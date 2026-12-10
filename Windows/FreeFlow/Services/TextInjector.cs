@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using WindowsInput;
@@ -39,8 +40,26 @@ public class TextInjector
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+    // Synchronous WM_PASTE with a timeout: paste completes before this returns (so the
+    // clipboard restore below cannot race it), but a hung target cannot block us forever.
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam,
+        uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    private const uint SMTO_BLOCK = 0x0001;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
@@ -112,6 +131,74 @@ public class TextInjector
         return (focusRestored, focusedChild);
     }
 
+    /// <summary>Class + title of a window, for log lines (diagnosing paste targets).</summary>
+    private static string DescribeWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return "NULL";
+        var cls = new StringBuilder(256);
+        GetClassName(hWnd, cls, cls.Capacity);
+        var title = new StringBuilder(256);
+        GetWindowText(hWnd, title, title.Capacity);
+        return $"hwnd={hWnd} class='{cls}' title='{title}'";
+    }
+
+    /// <summary>
+    /// Re-reads the focused child AFTER activation. The handle captured before
+    /// SetForegroundWindow can be stale (focus moves during activation), so the
+    /// paste target must be sampled once the target window is foreground.
+    /// </summary>
+    private static IntPtr GetFocusedChildAfterActivation(IntPtr topHwnd)
+    {
+        uint currentThreadId = GetCurrentThreadId();
+        uint targetThreadId = GetWindowThreadProcessId(topHwnd, out _);
+        bool attached = false;
+        try
+        {
+            if (currentThreadId != targetThreadId)
+            {
+                attached = AttachThreadInput(currentThreadId, targetThreadId, true);
+            }
+            return GetFocus();
+        }
+        finally
+        {
+            if (attached)
+            {
+                AttachThreadInput(currentThreadId, targetThreadId, false);
+            }
+        }
+    }
+
+    // Virtual-key sides (VK_LCONTROL etc.) paired with their simulator key codes.
+    private static readonly (int Vk, VirtualKeyCode Key)[] ModifierSides =
+    {
+        (0xA2, VirtualKeyCode.LCONTROL), (0xA3, VirtualKeyCode.RCONTROL),
+        (0xA0, VirtualKeyCode.LSHIFT), (0xA1, VirtualKeyCode.RSHIFT),
+        (0xA4, VirtualKeyCode.LMENU), (0xA5, VirtualKeyCode.RMENU),
+    };
+
+    /// <summary>
+    /// Releases only Ctrl/Shift/Alt sides that are PHYSICALLY held right now.
+    ///
+    /// Deliberately never touches the Win keys: the push-to-talk hook swallows the
+    /// real Win key-UP (so the Start menu does not open), which leaves the shell
+    /// with a dangling "Win still down" state. A synthetic Win-UP sent from here
+    /// would complete that chord for the shell and open Start/Search, stealing
+    /// the foreground window immediately before the paste. Sending lone key-ups
+    /// for keys that are not held is likewise what caused the theft.
+    /// </summary>
+    private void ReleasePhysicallyHeldModifiers()
+    {
+        foreach (var (vk, key) in ModifierSides)
+        {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+            {
+                _inputSimulator.Keyboard.KeyUp(key);
+                LogService.Write($"Released physically-held modifier VK 0x{vk:X2}");
+            }
+        }
+    }
+
     public async Task PasteTextAsync(string text, IntPtr targetWindowHandle, uint expectedProcessId = 0)
     {
         if (string.IsNullOrEmpty(text)) return;
@@ -180,53 +267,85 @@ public class TextInjector
                 (focusRestored, focusedChild) = ForceForegroundAndGetFocus(targetWindowHandle);
                 LogService.Write($"ForceForeground: restored={focusRestored}, child={focusedChild}, target={targetWindowHandle}, current={GetForegroundWindow()}");
                 await Task.Delay(200);
+
+                // Focus can move during activation; sample the focused child again
+                // now that the target is foreground so WM_PASTE hits the real editor.
+                IntPtr focusedAfter = GetFocusedChildAfterActivation(targetWindowHandle);
+                if (focusedAfter != IntPtr.Zero)
+                {
+                    focusedChild = focusedAfter;
+                }
+                LogService.Write($"Focused child after activation: {DescribeWindow(focusedChild)}");
             }
             else
             {
                 LogService.Write($"Warning: Target window handle invalid ({targetWindowHandle})");
             }
 
-            // Release all modifiers that might be physically held
-            var modifiers = new[]
-            {
-                VirtualKeyCode.LWIN, VirtualKeyCode.RWIN,
-                VirtualKeyCode.SHIFT, VirtualKeyCode.LSHIFT, VirtualKeyCode.RSHIFT,
-                VirtualKeyCode.CONTROL, VirtualKeyCode.LCONTROL, VirtualKeyCode.RCONTROL,
-                VirtualKeyCode.MENU, VirtualKeyCode.LMENU, VirtualKeyCode.RMENU
-            };
-            foreach (var mod in modifiers) _inputSimulator.Keyboard.KeyUp(mod);
+            // Release only modifiers actually held (never Win keys - see helper).
+            ReleasePhysicallyHeldModifiers();
             await Task.Delay(100);
 
-            // If focus was restored, Ctrl+V works universally (Word, browsers, etc.)
-            // If not, fall back to WM_PASTE directed at the child control (Notepad++, etc.)
-            if (focusRestored)
+            // Paste. Primary: WM_PASTE to the focused child control (sampled after
+            // activation above). Synthetic Ctrl+V keystrokes do not trigger paste in
+            // Notepad/Notepad++ on this machine (verified locally: Ctrl+A works and
+            // the clipboard holds the transcript, yet Ctrl+V inserts nothing, while
+            // WM_PASTE to the focused Edit/Scintilla pastes reliably). WM_PASTE via
+            // SendMessageTimeout is also synchronous, so the clipboard restore below
+            // cannot race it, and the timeout keeps a hung target from blocking us.
+            // Fallback (only when there is no distinct focused child, or WM_PASTE
+            // itself failed): a Ctrl+V chord. Never both - that would double-paste.
+            bool pasted = false;
+            bool hasDistinctChild = focusedChild != IntPtr.Zero
+                && focusedChild != targetWindowHandle
+                && IsWindow(focusedChild);
+            if (hasDistinctChild && expectedProcessId != 0)
             {
-                _inputSimulator.Keyboard.KeyDown(VirtualKeyCode.CONTROL);
-                await Task.Delay(50);
-                _inputSimulator.Keyboard.KeyPress(VirtualKeyCode.VK_V);
-                await Task.Delay(50);
-                _inputSimulator.Keyboard.KeyUp(VirtualKeyCode.CONTROL);
-                LogService.Write("Pasted via Ctrl+V (focus restored)");
-            }
-            else
-            {
-                // Send WM_PASTE to the focused child control (e.g., Scintilla in Notepad++)
-                IntPtr pasteTarget = (focusedChild != IntPtr.Zero && IsWindow(focusedChild))
-                    ? focusedChild
-                    : targetWindowHandle;
-
-                if (pasteTarget != IntPtr.Zero && IsWindow(pasteTarget))
+                GetWindowThreadProcessId(focusedChild, out uint childPid);
+                if (childPid != expectedProcessId)
                 {
-                    LogService.Write($"Pasted via WM_PASTE to {pasteTarget} (focus not restored)");
-                    // PostMessage (not SendMessage): a hung/slow target must not block us indefinitely.
-                    if (!PostMessage(pasteTarget, WM_PASTE, IntPtr.Zero, IntPtr.Zero))
+                    hasDistinctChild = false;
+                }
+            }
+
+            if (hasDistinctChild)
+            {
+                IntPtr timeoutResult = SendMessageTimeout(focusedChild, WM_PASTE, IntPtr.Zero, IntPtr.Zero,
+                    SMTO_BLOCK | SMTO_ABORTIFHUNG, 3000, out _);
+                int error = Marshal.GetLastWin32Error();
+                if (timeoutResult != IntPtr.Zero)
+                {
+                    pasted = true;
+                    LogService.Write($"Pasted via WM_PASTE to focused child {DescribeWindow(focusedChild)}");
+                }
+                else
+                {
+                    LogService.Write($"WM_PASTE to {DescribeWindow(focusedChild)} failed (err={error}); falling back");
+                }
+            }
+
+            if (!pasted)
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (targetWindowHandle != IntPtr.Zero && fg == targetWindowHandle)
+                {
+                    _inputSimulator.Keyboard.ModifiedKeyStroke(VirtualKeyCode.CONTROL, VirtualKeyCode.VK_V);
+                    pasted = true;
+                    LogService.Write($"Pasted via Ctrl+V fallback (fg={DescribeWindow(fg)})");
+                }
+                else if (hasDistinctChild)
+                {
+                    // Foreground is elsewhere but we know the editor: best-effort
+                    // background paste so the transcript is not lost entirely.
+                    if (PostMessage(focusedChild, WM_PASTE, IntPtr.Zero, IntPtr.Zero))
                     {
-                        LogService.Write($"WM_PASTE PostMessage failed for {pasteTarget}");
+                        pasted = true;
+                        LogService.Write($"Pasted via WM_PASTE PostMessage to focused child {DescribeWindow(focusedChild)} (fg={DescribeWindow(fg)})");
                     }
                 }
                 else
                 {
-                    LogService.Write("Paste failed: no valid target for WM_PASTE");
+                    LogService.Write($"Paste failed: no valid target (fg={DescribeWindow(fg)}, target={targetWindowHandle}, child={focusedChild})");
                 }
             }
 

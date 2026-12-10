@@ -48,6 +48,18 @@ public class LowLevelKeyboardHook : IDisposable
     {
         if (nCode >= 0)
         {
+            // KBDLLHOOKSTRUCT.dwFlags lives at offset 8; LLKHF_INJECTED (0x01) marks
+            // SendInput/keybd_event synthesized input. Never feed injected events into
+            // hotkey state or suppression: our own paste keystrokes (and any other
+            // simulated input) must not toggle recording state or feed back into the
+            // hook logic. Forward them untouched. (Trade-off: hotkeys triggered by
+            // other remapping tools via SendInput will not be seen.)
+            uint flags = (uint)Marshal.ReadInt32(lParam, 8);
+            if ((flags & 0x01) != 0)
+            {
+                return CallNextHookEx(_hookId, nCode, wParam, lParam);
+            }
+
             try
             {
                 int vkCode = Marshal.ReadInt32(lParam);
