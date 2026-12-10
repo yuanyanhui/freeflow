@@ -140,7 +140,7 @@ public class ScreenCaptureService
             if (encoder == null) return null;
 
             using var parameters = new EncoderParameters(1);
-            parameters.Param[0] = new EncoderParameter(Encoder.Quality, (long)quality);
+            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
 
             using var ms = new MemoryStream();
             toEncode.Save(ms, encoder, parameters);

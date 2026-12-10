@@ -9,7 +9,7 @@ public class AudioRecorderService : IDisposable
     private readonly object _sync = new();
     private WaveInEvent? _waveIn;
     private WaveFileWriter? _writer;
-    private EventHandler<DataAvailableEventArgs>? _dataHandler;
+    private EventHandler<WaveInEventArgs>? _dataHandler;
     private string? _tempFilePath;
 
     public float CurrentLevel { get; private set; }
@@ -39,7 +39,7 @@ public class AudioRecorderService : IDisposable
         {
             WaveInEvent? candidate = null;
             WaveFileWriter? writer = null;
-            EventHandler<DataAvailableEventArgs>? handler = null;
+            EventHandler<WaveInEventArgs>? handler = null;
             try
             {
                 candidate = new WaveInEvent
@@ -76,7 +76,7 @@ public class AudioRecorderService : IDisposable
             "Failed to start the selected microphone. Try a different input device in Settings.", lastError);
     }
 
-    private void OnDataAvailable(WaveFileWriter writer, DataAvailableEventArgs e)
+    private void OnDataAvailable(WaveFileWriter writer, WaveInEventArgs e)
     {
         try
         {
