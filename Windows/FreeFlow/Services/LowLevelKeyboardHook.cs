@@ -19,6 +19,14 @@ public class LowLevelKeyboardHook : IDisposable
     public event Action<Key>? OnKeyDown;
     public event Action<Key>? OnKeyUp;
 
+    /// <summary>
+    /// Optional predicate (key, isDown) -> true to swallow the keystroke instead of
+    /// passing it to the OS/foreground app. Queried before the down/up events fire,
+    /// so it sees pre-event state. Lets App suppress the Win+J chord (no stray "j",
+    /// no Start menu) and single push-to-talk keys (Caps Lock must not toggle).
+    /// </summary>
+    public Func<Key, bool, bool>? ShouldSuppress;
+
     public LowLevelKeyboardHook()
     {
         _proc = HookCallback;
@@ -40,16 +48,29 @@ public class LowLevelKeyboardHook : IDisposable
     {
         if (nCode >= 0)
         {
-            int vkCode = Marshal.ReadInt32(lParam);
-            Key key = KeyInterop.KeyFromVirtualKey(vkCode);
+            try
+            {
+                int vkCode = Marshal.ReadInt32(lParam);
+                Key key = KeyInterop.KeyFromVirtualKey(vkCode);
+                bool isDown = wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN;
+                bool isUp = wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP;
 
-            if (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN)
-            {
-                OnKeyDown?.Invoke(key);
+                if (isDown || isUp)
+                {
+                    bool suppress = false;
+                    try { suppress = ShouldSuppress?.Invoke(key, isDown) ?? false; }
+                    catch { /* a faulty predicate must not break the hook */ }
+
+                    if (isDown) OnKeyDown?.Invoke(key);
+                    else OnKeyUp?.Invoke(key);
+
+                    if (suppress) return (IntPtr)1;
+                }
             }
-            else if (wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP)
+            catch (Exception ex)
             {
-                OnKeyUp?.Invoke(key);
+                // Never let an exception escape a low-level hook callback.
+                LogService.Write(ex, "Keyboard hook callback failed");
             }
         }
         return CallNextHookEx(_hookId, nCode, wParam, lParam);

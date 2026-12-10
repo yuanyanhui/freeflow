@@ -7,24 +7,8 @@
         ShowActivated="False" Focusable="False">
     <Border Background="#CC000000" CornerRadius="25">
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-            <Ellipse x:Name="RecordingDot" Width="10" Height="10" Fill="Red" Margin="0,0,10,0">
-                <Ellipse.Style>
-                    <Style TargetType="Ellipse">
-                        <Style.Triggers>
-                            <EventTrigger RoutedEvent="Loaded">
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                                         From="1.0" To="0.3" Duration="0:0:0.5"
-                                                         AutoReverse="True" RepeatBehavior="Forever" />
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </EventTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </Ellipse.Style>
-            </Ellipse>
-            <TextBlock x:Name="StatusText" Text="Recording..." Foreground="White" FontWeight="Bold"/>
+            <StackPanel x:Name="WaveformPanel" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <TextBlock x:Name="StatusText" Text="Recording..." Foreground="White" FontWeight="Bold" VerticalAlignment="Center"/>
         </StackPanel>
     </Border>
 </Window>

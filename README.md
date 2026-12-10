@@ -33,6 +33,17 @@ One of the cool features is that it's context aware. If you're replying to an em
 
 An added bonus is that there's no FreeFlow server, so no data is stored or retained - making it more privacy friendly than the SaaS apps. The only information that leaves your computer are the API calls to Groq's transcription and LLM API (LLM is for post-processing the transcription to adapt to context).
 
+### Windows
+
+A Windows port (C# / .NET 8 / WPF) lives in the `Windows/` folder. It is distributed as a CI-built zip artifact rather than a signed installer, and requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0).
+
+1. Download/extract the Windows build (or build from source: `dotnet build Windows/FreeFlow/FreeFlow.csproj`)
+2. Run `FreeFlow.exe` — it sits in the system tray; on first run Settings opens automatically
+3. Paste a free Groq API key from [groq.com](https://groq.com/) into Settings and save
+4. Hold `Win + J` (configurable in Settings) to record, release to have the transcript pasted into the current text field
+
+With post-processing enabled (default), FreeFlow sends the audio plus a screenshot of the active window to Groq so names/terms from your screen are spelled correctly. Errors are logged to `%APPDATA%\FreeFlow\freeflow.log` (tray icon → View Logs).
+
 ### FAQ
 
 **Why does this use Groq instead of a local transcription model?**

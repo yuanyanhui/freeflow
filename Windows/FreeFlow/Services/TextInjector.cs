@@ -37,7 +37,7 @@ public class TextInjector
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetFocus();
@@ -71,23 +71,23 @@ public class TextInjector
 
         try
         {
-            // Attach our thread to the target window's thread so GetFocus works
+            // Attach our thread to the target window's thread so GetFocus works.
+            // Only record attachments that actually succeeded, so cleanup in
+            // finally never detaches a queue we did not attach (or failed to).
             if (currentThreadId != targetThreadId)
             {
-                AttachThreadInput(currentThreadId, targetThreadId, true);
-                attachedCurrentToTarget = true;
+                attachedCurrentToTarget = AttachThreadInput(currentThreadId, targetThreadId, true);
             }
 
             // Also attach to the current foreground's thread if different
             if (currentThreadId != foregroundThreadId && foregroundThreadId != targetThreadId)
             {
-                AttachThreadInput(currentThreadId, foregroundThreadId, true);
-                attachedCurrentToForeground = true;
+                attachedCurrentToForeground = AttachThreadInput(currentThreadId, foregroundThreadId, true);
             }
 
             // Get the focused child control (e.g., Scintilla in Notepad++)
             focusedChild = GetFocus();
-            System.Diagnostics.Debug.WriteLine($"GetFocus returned: {focusedChild}");
+            LogService.Write($"GetFocus returned: {focusedChild}");
 
             // Now bring the target to foreground
             // Only restore if minimized (iconic). If maximized or normal, SW_SHOW might restore it down.
@@ -112,9 +112,36 @@ public class TextInjector
         return (focusRestored, focusedChild);
     }
 
-    public async Task PasteTextAsync(string text, IntPtr targetWindowHandle)
+    public async Task PasteTextAsync(string text, IntPtr targetWindowHandle, uint expectedProcessId = 0)
     {
         if (string.IsNullOrEmpty(text)) return;
+
+        // HWNDs can be recycled after the target closes during the API round-trip.
+        // Refuse to paste if the handle now belongs to a different process.
+        if (expectedProcessId != 0 && targetWindowHandle != IntPtr.Zero && IsWindow(targetWindowHandle))
+        {
+            GetWindowThreadProcessId(targetWindowHandle, out uint currentPid);
+            if (currentPid != expectedProcessId)
+            {
+                LogService.Write($"Paste aborted: target handle reused by pid {currentPid}, expected {expectedProcessId}");
+                return;
+            }
+        }
+
+        // Remember the user's previous clipboard text so dictation doesn't destroy it.
+        // (Non-text clipboard content such as images/files cannot be restored this way;
+        // in that case the transcript is left on the clipboard for the user to use.)
+        bool hadPreviousText = false;
+        string? previousText = null;
+        await Application.Current.Dispatcher.InvokeAsync(() =>
+        {
+            try
+            {
+                hadPreviousText = Clipboard.ContainsText();
+                if (hadPreviousText) previousText = Clipboard.GetText();
+            }
+            catch { }
+        });
 
         try
         {
@@ -138,7 +165,7 @@ public class TextInjector
 
             if (!setSuccess)
             {
-                System.Diagnostics.Debug.WriteLine("Paste failed: Could not set clipboard text");
+                LogService.Write("Paste failed: Could not set clipboard text");
                 return;
             }
 
@@ -151,12 +178,12 @@ public class TextInjector
             if (targetWindowHandle != IntPtr.Zero && IsWindow(targetWindowHandle))
             {
                 (focusRestored, focusedChild) = ForceForegroundAndGetFocus(targetWindowHandle);
-                System.Diagnostics.Debug.WriteLine($"ForceForeground: restored={focusRestored}, child={focusedChild}, target={targetWindowHandle}, current={GetForegroundWindow()}");
+                LogService.Write($"ForceForeground: restored={focusRestored}, child={focusedChild}, target={targetWindowHandle}, current={GetForegroundWindow()}");
                 await Task.Delay(200);
             }
             else
             {
-                System.Diagnostics.Debug.WriteLine($"Warning: Target window handle invalid ({targetWindowHandle})");
+                LogService.Write($"Warning: Target window handle invalid ({targetWindowHandle})");
             }
 
             // Release all modifiers that might be physically held
@@ -179,7 +206,7 @@ public class TextInjector
                 _inputSimulator.Keyboard.KeyPress(VirtualKeyCode.VK_V);
                 await Task.Delay(50);
                 _inputSimulator.Keyboard.KeyUp(VirtualKeyCode.CONTROL);
-                System.Diagnostics.Debug.WriteLine("Pasted via Ctrl+V (focus restored)");
+                LogService.Write("Pasted via Ctrl+V (focus restored)");
             }
             else
             {
@@ -190,21 +217,49 @@ public class TextInjector
 
                 if (pasteTarget != IntPtr.Zero && IsWindow(pasteTarget))
                 {
-                    System.Diagnostics.Debug.WriteLine($"Pasted via WM_PASTE to {pasteTarget} (focus not restored)");
-                    SendMessage(pasteTarget, WM_PASTE, IntPtr.Zero, IntPtr.Zero);
+                    LogService.Write($"Pasted via WM_PASTE to {pasteTarget} (focus not restored)");
+                    // PostMessage (not SendMessage): a hung/slow target must not block us indefinitely.
+                    if (!PostMessage(pasteTarget, WM_PASTE, IntPtr.Zero, IntPtr.Zero))
+                    {
+                        LogService.Write($"WM_PASTE PostMessage failed for {pasteTarget}");
+                    }
                 }
                 else
                 {
-                    System.Diagnostics.Debug.WriteLine("Paste failed: no valid target for WM_PASTE");
+                    LogService.Write("Paste failed: no valid target for WM_PASTE");
                 }
             }
 
             // Wait for paste to be processed
             await Task.Delay(500);
+
+            // Restore the user's previous clipboard text, unless they copied
+            // something else in the meantime (never clobber newer content).
+            if (hadPreviousText && previousText != null)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    bool restored = false;
+                    await Application.Current.Dispatcher.InvokeAsync(() =>
+                    {
+                        try
+                        {
+                            if (Clipboard.ContainsText() && Clipboard.GetText() == text)
+                            {
+                                Clipboard.SetText(previousText, TextDataFormat.UnicodeText);
+                                restored = true;
+                            }
+                        }
+                        catch { }
+                    });
+                    if (restored) break;
+                    await Task.Delay(100);
+                }
+            }
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Paste failed: {ex.Message}");
+            LogService.Write($"Paste failed: {ex.Message}");
         }
     }
 }
